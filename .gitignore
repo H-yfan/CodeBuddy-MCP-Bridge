@@ -6,3 +6,8 @@
 !server.cjs
 !setup.ps1
 !test.cjs
+!session.cjs
+!review.cjs
+!session.test.cjs
+!projects.test.cjs
+!WB-Panel.pyw

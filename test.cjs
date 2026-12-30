@@ -1,6 +1,19 @@
+process.env.WB_PROFILE_ROOT = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'wb-offline-'));
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { handle, parseReply } = require('./server.cjs');
+test('free mode pins both tools and blocks conflicting overrides', async () => {
+  const seen = [];
+  const run = (q,s,m) => { seen.push(m); return 'ok'; };
+  for (const name of ['ask_codebuddy','submit_codebuddy']) {
+    const args = {text:'test', task:'free'};
+    assert.equal((await call(name,{...args,model:'minimax-m4'},run)).error.code,-32602);
+    const r = await call(name,args,run);
+    if (name === 'submit_codebuddy')
+      await call('read_codebuddy',{job:JSON.parse(r.result.content[0].text).job},run);
+  }
+  assert.deepEqual(seen,['hy4.1-flash','hy4.1-flash']);
+});
 const call = (name, args, run) => handle({ id: 1, method: 'tools/call', params: { name, arguments: args } }, run);
 
 test('handles arrays, single results and noisy JSON lines', () => {
@@ -13,8 +26,8 @@ test('handles arrays, single results and noisy JSON lines', () => {
 test('sanitizes diagnostics', () => {
   assert.throws(() => parseReply('', '502 EACCES token=private', {}), { message: '502 EACCES' });
 });
-test('advertises four tools and ignores notifications', async () => {
-  assert.equal((await handle({ id: 0, method: 'tools/list' })).result.tools.length, 4);
+test('advertises five tools and ignores notifications', async () => {
+  assert.equal((await handle({ id: 0, method: 'tools/list' })).result.tools.length, 5);
   assert.equal(await handle({ method: 'notifications/initialized' }), undefined);
 });
 test('rejects invalid inputs', async () => {
@@ -52,13 +65,13 @@ test('30000 units, correct paging and no broken surrogate pairs',async()=>{
   } while(offset!==null);
   assert.equal(all,answer);
 });
-test('queue runs serially, recovers from failure and bounds backlog', async()=>{
+test('queue runs three concurrently, recovers from failure and bounds backlog', async()=>{
   const order=[]; let release;
   const gate=new Promise(r=>{release=r});
   const run=async q=>{order.push(q);await gate;if(q==='1')throw Error('timeout');return q};
   const ids=[];
   for(let i=0;i<9;i++) ids.push(await submit({text:String(i)},run));
-  assert.deepEqual(order,['0']);
+  assert.deepEqual(order,['0','1','2']);
   assert.equal((await call('submit_codebuddy',{text:'overflow'},run)).result.isError,true);
   release();
   assert.equal((await read(ids[1])).state,'failed');
@@ -95,10 +108,14 @@ test('actual stdio transport preserves long UTF8 and restricts tools',async()=>{
     "console.log(JSON.stringify([{type:'function_call',name},{type:'result',result:name+'|'+input.split('\\\\n').at(-1)}]));"
   ].join('\n').replace('\\\\n','\\n'));
   const {spawn}=require('node:child_process');
-  const proc=spawn(process.execPath,[path.join(__dirname,'server.cjs')],{env:{...process.env,CODEBUDDY_CLI:cli},windowsHide:true});
+  const session=require('node:crypto').randomUUID();
+  const store=path.join(tmp,'profiles');
+  fs.mkdirSync(path.join(store,'.wb-sessions',session),{recursive:true});
+  fs.writeFileSync(path.join(store,'.wb-sessions',session,'name.txt'),'test');
+  const proc=spawn(process.execPath,[path.join(__dirname,'server.cjs')],{env:{...process.env,WB_PROFILE_ROOT:store,CODEBUDDY_CLI:cli},windowsHide:true});
   const lines=require('node:readline').createInterface({input:proc.stdout})[Symbol.asyncIterator]();
   const send=async (name,args)=>{
-    proc.stdin.write(JSON.stringify({id:1,method:'tools/call',params:{name,arguments:args}})+'\n');
+    proc.stdin.write(JSON.stringify({id:1,method:'tools/call',params:{name,arguments:name==='read_codebuddy'?args:{...args,session}}})+'\n');
     return JSON.parse((await lines.next()).value).result.content[0].text;
   };
   try {
@@ -107,5 +124,29 @@ test('actual stdio transport preserves long UTF8 and restricts tools',async()=>{
     const {job}=JSON.parse(await send('submit_codebuddy',{text:'query',search:true}));
     const p=JSON.parse(await send('read_codebuddy',{job}));
     assert.match(p.text,/WEBSEARCH_CALLED.*\nWebSearch\|query$/);
-  } finally { proc.stdin.end();fs.unlinkSync(cli);fs.rmdirSync(tmp); }
+  } finally { proc.stdin.end();fs.unlinkSync(cli);fs.rmSync(store,{recursive:true});fs.rmdirSync(tmp); }
+});
+
+test('selects default and explicit models and rejects unknown IDs', async () => {
+  const calls = [];
+  const run = (...a) => { calls.push(a); return 'ok'; };
+  await call('ask_codebuddy',{text:'a'},run);
+  await call('ask_codebuddy',{text:'b',model:'minimax-m4'},run);
+  const r = await call('submit_codebuddy',{text:'c',search:true,model:'hy4.1-flash'},run);
+  await call('read_codebuddy',{job:JSON.parse(r.result.content[0].text).job},run);
+  for (const name of ['ask_codebuddy','submit_codebuddy'])
+    assert.equal((await call(name,{text:'d',model:'unknown'},run)).error.code,-32602);
+  assert.deepEqual(calls,[['a',false,'kimi-k3.2-flash'],['b',false,'minimax-m4'],['c',true,'hy4.1-flash']]);
+});
+
+test('task routing, queue, overrides and invalid categories', async () => {
+  const seen=[];
+  const run=(q,s,m)=>{seen.push(m);return 'ok'};
+  for(const task of ['screening','research','math'])
+    await call('ask_codebuddy',{text:'test',task},run);
+  const job=JSON.parse((await call('submit_codebuddy',{text:'test',task:'review'},run)).result.content[0].text).job;
+  await call('read_codebuddy',{job},run);
+  await call('ask_codebuddy',{text:'test',task:'math',model:'qwen4-max'},run);
+  assert.equal((await call('submit_codebuddy',{text:'test',task:'constructor'},run)).error.code,-32602);
+  assert.deepEqual(seen,['hy4.1-flash','kimi-k3.2-flash','deepseek-v4.1-flash','minimax-m4','qwen4-max']);
 });
